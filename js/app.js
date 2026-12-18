@@ -261,7 +261,7 @@ function renderIdeas() {
 
     return `
       <article class="glass idea-card">
-        <button class="vote-btn ${voted ? 'voted' : ''}" type="button" data-vote-idea="${esc(item.id)}" aria-pressed="${voted}" title="Upvote this stop">
+        <button class="vote-btn ${voted ? 'voted' : ''}" type="button" data-vote-idea="${esc(item.id)}" data-tooltip="Upvote" aria-label="Upvote" aria-pressed="${voted}" title="Upvote">
           <span class="vote-arrow">▲</span>
           <span class="vote-count">${votes}</span>
         </button>
