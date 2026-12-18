@@ -141,14 +141,23 @@ body {
   min-height: 32px;
   padding: 5px 11px;
   border-radius: 999px;
-  background: rgba(12, 22, 20, 0.56);
-  border: 1px solid rgba(226, 179, 98, 0.28);
-  color: var(--gold-bright);
+  background: rgba(12, 22, 20, 0.62);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: var(--text-secondary);
   font-size: 0.74rem;
   font-weight: 500;
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
 }
+
+.g-brand {
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+.g-brand .gb { color: #5B9BFF; }
+.g-brand .gr { color: #F26B5B; }
+.g-brand .gy { color: #FDD663; }
+.g-brand .gg { color: #57C978; }
 
 .sync-pill {
   display: inline-flex;
