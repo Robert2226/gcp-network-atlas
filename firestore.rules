@@ -1,0 +1,253 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // App: "Yosemite Winter Escape" collaborative family day-trip planner
+    // Auth: Silent anonymous sign-in (signInAnonymously()) on page load
+    // Scope: All trip documents are locked to tripId == 'yosemite-2026'
+    //
+    // Collection: trips/{tripId}/ideas/{ideaId} (tripId == 'yosemite-2026')
+    //   - time: string (required, 0..40 chars)
+    //   - title: string (required, 1..120 chars)
+    //   - why: string (required, 0..360 chars)
+    //   - addedBy: string (required, 1..40 chars)
+    //   - votes: int (required, 0..500)
+    //   - voters: list (required, max 50 entries)
+    //   - orderHint: int | float (optional)
+    //   - createdAt: int (>= 0) | timestamp (required, immutable on update)
+    //   - updatedAt: int (>= 0) | timestamp (required)
+    //
+    // Collection: trips/{tripId}/comments/{commentId} (tripId == 'yosemite-2026')
+    //   - name: string (required, 1..40 chars)
+    //   - text: string (required, 1..500 chars)
+    //   - date: string (required, 0..20 chars)
+    //   - reactions: map (required, keys only in ['heart', 'snow', 'tree', 'hands'], each int 0..500)
+    //   - createdAt: int (>= 0) | timestamp (required, immutable on update)
+    //   - updatedAt: int (>= 0) | timestamp (optional)
+    //
+    // Collection: trips/{tripId}/meta/{docId} (tripId == 'yosemite-2026')
+    //   Document 'broadcast':
+    //     - message: string (required, 0..240 chars)
+    //     - author: string (required, 1..40 chars)
+    //     - updatedAt: int (>= 0) | timestamp (required)
+    //   Document 'config':
+    //     - photoAlbumUrl: string (required, 0..300 chars, '' or '^https://.*')
+    //     - updatedAt: int (>= 0) | timestamp (required)
+    //
+    // Collection: trips/{tripId}/gear/{gearId} (tripId == 'yosemite-2026')
+    //   - label: string (required, 1..80 chars)
+    //   - claimedBy: string (required, 0..40 chars)
+    //   - checked: bool (required)
+    //   - updatedAt: int (>= 0) | timestamp (required)
+    //
+    // Collection: trips/{tripId}/scores/{scoreId} (tripId == 'yosemite-2026')
+    //   - name: string (required, 1..40 chars)
+    //   - score: int (required, 0..99999)
+    //   - hits: int (required, 0..500)
+    //   - accuracy: int (required, 0..100)
+    //   - createdAt: int (>= 0) | timestamp (required; create/read only)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Verify caller has an active Firebase Auth session (including anonymous auth).
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Lock all reads/writes strictly to the single planned trip document tree.
+    function isTargetTrip(tripId) {
+      return tripId == 'yosemite-2026';
+    }
+
+    // Verify document has no extraneous fields beyond the allowed schema.
+    function hasOnlyAllowedFields(data, allowedFields) {
+      return data.keys().hasOnly(allowedFields);
+    }
+
+    // Verify document contains every required field in the schema.
+    function hasRequiredFields(data, requiredFields) {
+      return data.keys().hasAll(requiredFields);
+    }
+
+    // Validate string type and inclusive length bounds.
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Validate integer within inclusive [minVal, maxVal] bounds.
+    function isValidIntRange(val, minVal, maxVal) {
+      return val is int && val >= minVal && val <= maxVal;
+    }
+
+    // Accept either a Firestore Timestamp or a non-negative integer epoch millis.
+    function isValidTimestampOrMillis(val) {
+      return (val is timestamp) || (val is int && val >= 0);
+    }
+
+    // Ensure immutable fields are not modified during an update operation.
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate a single reaction count key if present in the reactions map.
+    function isValidReactionCount(reactions, key) {
+      return !(key in reactions) || isValidIntRange(reactions[key], 0, 500);
+    }
+
+    // Validate the comment reactions map keys and integer bounds.
+    function isValidReactionsMap(reactions) {
+      return reactions is map &&
+        reactions.keys().hasOnly(['heart', 'snow', 'tree', 'hands']) &&
+        isValidReactionCount(reactions, 'heart') &&
+        isValidReactionCount(reactions, 'snow') &&
+        isValidReactionCount(reactions, 'tree') &&
+        isValidReactionCount(reactions, 'hands');
+    }
+
+    // ===============================================================
+    // Domain Validators (Called on BOTH create and update)
+    // ===============================================================
+
+    function isValidIdea(data) {
+      return hasOnlyAllowedFields(data, [
+          'time', 'title', 'why', 'addedBy', 'votes', 'voters',
+          'orderHint', 'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'time', 'title', 'why', 'addedBy', 'votes', 'voters',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidString(data.time, 0, 40) &&
+        isValidString(data.title, 1, 120) &&
+        isValidString(data.why, 0, 360) &&
+        isValidString(data.addedBy, 1, 40) &&
+        isValidIntRange(data.votes, 0, 500) &&
+        data.voters is list &&
+        data.voters.size() <= 50 &&
+        (!('orderHint' in data) || (data.orderHint is int || data.orderHint is float)) &&
+        isValidTimestampOrMillis(data.createdAt) &&
+        isValidTimestampOrMillis(data.updatedAt);
+    }
+
+    function isValidComment(data) {
+      return hasOnlyAllowedFields(data, [
+          'name', 'text', 'date', 'reactions', 'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'name', 'text', 'date', 'reactions', 'createdAt'
+        ]) &&
+        isValidString(data.name, 1, 40) &&
+        isValidString(data.text, 1, 500) &&
+        isValidString(data.date, 0, 20) &&
+        isValidReactionsMap(data.reactions) &&
+        isValidTimestampOrMillis(data.createdAt) &&
+        (!('updatedAt' in data) || isValidTimestampOrMillis(data.updatedAt));
+    }
+
+    function isValidBroadcast(data) {
+      return hasOnlyAllowedFields(data, ['message', 'author', 'updatedAt']) &&
+        hasRequiredFields(data, ['message', 'author', 'updatedAt']) &&
+        isValidString(data.message, 0, 240) &&
+        isValidString(data.author, 1, 40) &&
+        isValidTimestampOrMillis(data.updatedAt);
+    }
+
+    function isValidConfig(data) {
+      return hasOnlyAllowedFields(data, ['photoAlbumUrl', 'updatedAt']) &&
+        hasRequiredFields(data, ['photoAlbumUrl', 'updatedAt']) &&
+        isValidString(data.photoAlbumUrl, 0, 300) &&
+        (data.photoAlbumUrl == '' || data.photoAlbumUrl.matches('^https://.*')) &&
+        isValidTimestampOrMillis(data.updatedAt);
+    }
+
+    function isValidGearItem(data) {
+      return hasOnlyAllowedFields(data, ['label', 'claimedBy', 'checked', 'updatedAt']) &&
+        hasRequiredFields(data, ['label', 'claimedBy', 'checked', 'updatedAt']) &&
+        isValidString(data.label, 1, 80) &&
+        isValidString(data.claimedBy, 0, 40) &&
+        data.checked is bool &&
+        isValidTimestampOrMillis(data.updatedAt);
+    }
+
+    function isValidScore(data) {
+      return hasOnlyAllowedFields(data, ['name', 'score', 'hits', 'accuracy', 'createdAt']) &&
+        hasRequiredFields(data, ['name', 'score', 'hits', 'accuracy', 'createdAt']) &&
+        isValidString(data.name, 1, 40) &&
+        isValidIntRange(data.score, 0, 99999) &&
+        isValidIntRange(data.hits, 0, 500) &&
+        isValidIntRange(data.accuracy, 0, 100) &&
+        isValidTimestampOrMillis(data.createdAt);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Default deny all paths unless explicitly matched below.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    match /trips/{tripId} {
+
+      // Itinerary ideas board
+      match /ideas/{ideaId} {
+        allow read: if isAuthenticated() && isTargetTrip(tripId);
+        allow create: if isAuthenticated() && isTargetTrip(tripId) &&
+          isValidIdea(request.resource.data);
+        allow update: if isAuthenticated() && isTargetTrip(tripId) &&
+          isValidIdea(request.resource.data) &&
+          areImmutableFieldsUnchanged(['createdAt']);
+        allow delete: if isAuthenticated() && isTargetTrip(tripId);
+      }
+
+      // Family comments & reactions
+      match /comments/{commentId} {
+        allow read: if isAuthenticated() && isTargetTrip(tripId);
+        allow create: if isAuthenticated() && isTargetTrip(tripId) &&
+          isValidComment(request.resource.data);
+        allow update: if isAuthenticated() && isTargetTrip(tripId) &&
+          isValidComment(request.resource.data) &&
+          areImmutableFieldsUnchanged(['createdAt']);
+        allow delete: if isAuthenticated() && isTargetTrip(tripId);
+      }
+
+      // Trip metadata documents ('broadcast' and 'config' only)
+      match /meta/{docId} {
+        allow read: if isAuthenticated() && isTargetTrip(tripId);
+        allow create, update: if isAuthenticated() && isTargetTrip(tripId) && (
+          (docId == 'broadcast' && isValidBroadcast(request.resource.data)) ||
+          (docId == 'config' && isValidConfig(request.resource.data))
+        );
+        allow delete: if false;
+      }
+
+      // Shared packing / gear checklist
+      match /gear/{gearId} {
+        allow read: if isAuthenticated() && isTargetTrip(tripId);
+        allow create: if isAuthenticated() && isTargetTrip(tripId) &&
+          isValidGearItem(request.resource.data);
+        allow update: if isAuthenticated() && isTargetTrip(tripId) &&
+          isValidGearItem(request.resource.data);
+        allow delete: if isAuthenticated() && isTargetTrip(tripId);
+      }
+
+      // Snowball game high scores (append-only)
+      match /scores/{scoreId} {
+        allow read: if isAuthenticated() && isTargetTrip(tripId);
+        allow create: if isAuthenticated() && isTargetTrip(tripId) &&
+          isValidScore(request.resource.data);
+        allow update, delete: if false;
+      }
+    }
+  }
+}
