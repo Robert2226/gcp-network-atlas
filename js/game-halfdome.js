@@ -58,45 +58,73 @@ export function createHalfDomeGame({ canvas, onGameOver, onScoreUpdate }) {
     }));
   }
 
+  function ensureAudioUnlocked() {
+    if (!soundEnabled) return null;
+    try {
+      const Audio = window.AudioContext || window.webkitAudioContext;
+      if (!Audio) return null;
+      if (!audioCtx) {
+        audioCtx = new Audio();
+      }
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
+      // Play a tiny silent buffer synchronously on gesture to unlock iOS Safari audio
+      const buf = audioCtx.createBuffer(1, 1, 22050);
+      const src = audioCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(audioCtx.destination);
+      src.start(0);
+      return audioCtx;
+    } catch {
+      return null;
+    }
+  }
+
   function playSound(type) {
     if (!soundEnabled) return;
     try {
-      if (!audioCtx) {
-        const Audio = window.AudioContext || window.webkitAudioContext;
-        if (!Audio) return;
-        audioCtx = new Audio();
-      }
-      if (audioCtx.state === 'suspended') audioCtx.resume();
-      const now = audioCtx.currentTime;
-      const osc = audioCtx.createOscillator();
-      const gain = audioCtx.createGain();
-      osc.connect(gain);
-      gain.connect(audioCtx.destination);
+      const ctxAudio = ensureAudioUnlocked();
+      if (!ctxAudio) return;
 
-      if (type === 'throw') {
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(280, now);
-        osc.frequency.exponentialRampToValueAtTime(520, now + 0.09);
-        gain.gain.setValueAtTime(0.06, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
-        osc.start(now);
-        osc.stop(now + 0.1);
-      } else if (type === 'hit') {
-        osc.type = 'triangle';
-        osc.frequency.setValueAtTime(420, now);
-        osc.frequency.exponentialRampToValueAtTime(760, now + 0.11);
-        gain.gain.setValueAtTime(0.11, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
-        osc.start(now);
-        osc.stop(now + 0.14);
-      } else if (type === 'bonus') {
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(587, now);
-        osc.frequency.setValueAtTime(880, now + 0.07);
-        gain.gain.setValueAtTime(0.12, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
-        osc.start(now);
-        osc.stop(now + 0.22);
+      const scheduleTone = () => {
+        const now = ctxAudio.currentTime;
+        const osc = ctxAudio.createOscillator();
+        const gain = ctxAudio.createGain();
+        osc.connect(gain);
+        gain.connect(ctxAudio.destination);
+
+        if (type === 'throw') {
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(300, now);
+          osc.frequency.exponentialRampToValueAtTime(560, now + 0.09);
+          gain.gain.setValueAtTime(0.14, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+          osc.start(now);
+          osc.stop(now + 0.11);
+        } else if (type === 'hit') {
+          osc.type = 'triangle';
+          osc.frequency.setValueAtTime(440, now);
+          osc.frequency.exponentialRampToValueAtTime(820, now + 0.11);
+          gain.gain.setValueAtTime(0.22, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+          osc.start(now);
+          osc.stop(now + 0.15);
+        } else if (type === 'bonus') {
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(587, now);
+          osc.frequency.setValueAtTime(880, now + 0.07);
+          gain.gain.setValueAtTime(0.24, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+          osc.start(now);
+          osc.stop(now + 0.24);
+        }
+      };
+
+      if (ctxAudio.state === 'suspended') {
+        ctxAudio.resume().then(scheduleTone).catch(() => {});
+      } else {
+        scheduleTone();
       }
     } catch {
       // Ignore audio errors on restricted devices
@@ -550,6 +578,7 @@ export function createHalfDomeGame({ canvas, onGameOver, onScoreUpdate }) {
   }
 
   function startRound() {
+    ensureAudioUnlocked();
     running = true;
     timeLeft = ROUND_SECONDS;
     score = 0;
