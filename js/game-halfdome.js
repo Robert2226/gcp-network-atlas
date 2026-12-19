@@ -39,7 +39,127 @@ export function createHalfDomeGame({ canvas, onGameOver, onScoreUpdate }) {
   let windTarget = 0.6;
   let lastThrowAt = 0;
   let soundEnabled = true;
-  let audioCtx = null;
+  let audioUnlocked = false;
+  const soundPools = { throw: [], hit: [], bonus: [] };
+  const poolIndex = { throw: 0, hit: 0, bonus: 0 };
+
+  function buildWavBlobUrl(durationSec, sampleFn) {
+    const sampleRate = 22050;
+    const numSamples = Math.floor(sampleRate * durationSec);
+    const buffer = new ArrayBuffer(44 + numSamples * 2);
+    const view = new DataView(buffer);
+
+    const writeStr = (offset, str) => {
+      for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+    };
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + numSamples * 2, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true); // PCM
+    view.setUint16(20, 1, true);  // Linear PCM
+    view.setUint16(22, 1, true);  // Mono
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, 'data');
+    view.setUint32(40, numSamples * 2, true);
+
+    for (let i = 0; i < numSamples; i++) {
+      const t = i / sampleRate;
+      const sample = Math.max(-1, Math.min(1, sampleFn(t, durationSec)));
+      view.setInt16(44 + i * 2, sample * 32767, true);
+    }
+    return URL.createObjectURL(new Blob([buffer], { type: 'audio/wav' }));
+  }
+
+  function initSoundPools() {
+    if (soundPools.throw.length) return;
+    try {
+      const urls = {
+        throw: buildWavBlobUrl(0.11, (t, d) => {
+          const env = Math.sin((t / d) * Math.PI) * (1 - t / d);
+          const freq = 300 + (t / d) * 260;
+          return Math.sin(2 * Math.PI * freq * t) * env * 0.45;
+        }),
+        hit: buildWavBlobUrl(0.15, (t, d) => {
+          const env = Math.pow(1 - t / d, 1.4);
+          const freq = 440 + (t / d) * 380;
+          const crunch = (Math.random() * 2 - 1) * 0.25 * Math.pow(1 - t / d, 3);
+          return (Math.sin(2 * Math.PI * freq * t) * 0.65 + crunch) * env;
+        }),
+        bonus: buildWavBlobUrl(0.24, (t, d) => {
+          const env = Math.pow(1 - t / d, 1.1);
+          const freq = t < 0.09 ? 587 : 880;
+          return Math.sin(2 * Math.PI * freq * t) * env * 0.7;
+        })
+      };
+
+      const poolSizes = { throw: 3, hit: 3, bonus: 2 };
+      for (const key of Object.keys(urls)) {
+        for (let i = 0; i < poolSizes[key]; i++) {
+          const audio = new Audio(urls[key]);
+          audio.preload = 'auto';
+          audio.playsInline = true;
+          soundPools[key].push(audio);
+        }
+      }
+    } catch {
+      // Ignore audio initialization errors
+    }
+  }
+
+  function ensureAudioUnlocked() {
+    if (!soundEnabled) return;
+    initSoundPools();
+    if (audioUnlocked) return;
+    audioUnlocked = true;
+    try {
+      for (const key of Object.keys(soundPools)) {
+        for (const audio of soundPools[key]) {
+          audio.muted = true;
+          const p = audio.play();
+          if (p && typeof p.then === 'function') {
+            p.then(() => {
+              audio.pause();
+              audio.currentTime = 0;
+              audio.muted = false;
+            }).catch(() => {
+              audio.muted = false;
+            });
+          } else {
+            audio.pause();
+            audio.currentTime = 0;
+            audio.muted = false;
+          }
+        }
+      }
+    } catch {
+      // Ignore unlock errors
+    }
+  }
+
+  function playSound(type) {
+    if (!soundEnabled) return;
+    initSoundPools();
+    const pool = soundPools[type];
+    if (!pool || !pool.length) return;
+    try {
+      const idx = poolIndex[type] % pool.length;
+      poolIndex[type] += 1;
+      const audio = pool[idx];
+      audio.muted = false;
+      audio.volume = type === 'throw' ? 0.55 : 0.85;
+      audio.currentTime = 0;
+      const p = audio.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => {});
+      }
+    } catch {
+      // Ignore playback errors
+    }
+  }
 
   let climbers = [];
   let bonusTarget = null;
@@ -56,79 +176,6 @@ export function createHalfDomeGame({ canvas, onGameOver, onScoreUpdate }) {
       r: Math.random() * 2 + 0.8,
       vy: 0.4 + Math.random() * 0.7
     }));
-  }
-
-  function ensureAudioUnlocked() {
-    if (!soundEnabled) return null;
-    try {
-      const Audio = window.AudioContext || window.webkitAudioContext;
-      if (!Audio) return null;
-      if (!audioCtx) {
-        audioCtx = new Audio();
-      }
-      if (audioCtx.state === 'suspended') {
-        audioCtx.resume().catch(() => {});
-      }
-      // Play a tiny silent buffer synchronously on gesture to unlock iOS Safari audio
-      const buf = audioCtx.createBuffer(1, 1, 22050);
-      const src = audioCtx.createBufferSource();
-      src.buffer = buf;
-      src.connect(audioCtx.destination);
-      src.start(0);
-      return audioCtx;
-    } catch {
-      return null;
-    }
-  }
-
-  function playSound(type) {
-    if (!soundEnabled) return;
-    try {
-      const ctxAudio = ensureAudioUnlocked();
-      if (!ctxAudio) return;
-
-      const scheduleTone = () => {
-        const now = ctxAudio.currentTime;
-        const osc = ctxAudio.createOscillator();
-        const gain = ctxAudio.createGain();
-        osc.connect(gain);
-        gain.connect(ctxAudio.destination);
-
-        if (type === 'throw') {
-          osc.type = 'sine';
-          osc.frequency.setValueAtTime(300, now);
-          osc.frequency.exponentialRampToValueAtTime(560, now + 0.09);
-          gain.gain.setValueAtTime(0.14, now);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
-          osc.start(now);
-          osc.stop(now + 0.11);
-        } else if (type === 'hit') {
-          osc.type = 'triangle';
-          osc.frequency.setValueAtTime(440, now);
-          osc.frequency.exponentialRampToValueAtTime(820, now + 0.11);
-          gain.gain.setValueAtTime(0.22, now);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
-          osc.start(now);
-          osc.stop(now + 0.15);
-        } else if (type === 'bonus') {
-          osc.type = 'sine';
-          osc.frequency.setValueAtTime(587, now);
-          osc.frequency.setValueAtTime(880, now + 0.07);
-          gain.gain.setValueAtTime(0.24, now);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
-          osc.start(now);
-          osc.stop(now + 0.24);
-        }
-      };
-
-      if (ctxAudio.state === 'suspended') {
-        ctxAudio.resume().then(scheduleTone).catch(() => {});
-      } else {
-        scheduleTone();
-      }
-    } catch {
-      // Ignore audio errors on restricted devices
-    }
   }
 
   function spawnClimber(startAtBottom = false) {
@@ -627,6 +674,7 @@ export function createHalfDomeGame({ canvas, onGameOver, onScoreUpdate }) {
   }
 
   canvas.addEventListener('pointerdown', handlePointerDown);
+  canvas.addEventListener('touchend', () => ensureAudioUnlocked(), { passive: true });
   initBgSnow();
   render();
 
