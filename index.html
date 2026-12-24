@@ -3,12 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>GCP Network Atlas — Regions, Zones &amp; Global Backbone</title>
-  <meta name="description" content="Interactive dark NOC learning map of publicly documented Google Cloud regions, zones, conceptual fiber routes, latency estimates, and architecture quizzes." />
+  <title>GCP Network Atlas — Regions, Data Centers &amp; Subsea Cables</title>
+  <meta name="description" content="Interactive dark NOC map of publicly documented Google Cloud regions, zones, Google data center campuses (city-level only), and named subsea cable systems." />
 
   <meta property="og:type" content="website" />
   <meta property="og:title" content="GCP Network Atlas" />
-  <meta property="og:description" content="Explore publicly documented Google Cloud regions, zones, global fiber routes, and test your cloud networking knowledge." />
+  <meta property="og:description" content="Explore publicly documented Google Cloud regions, zones, data center metro sites, and subsea fiber cables." />
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -22,13 +22,12 @@
       <span class="brand-dot" aria-hidden="true"></span>
       <div>
         <h1 class="brand-title">GCP Network Atlas</h1>
-        <p class="brand-sub">Public regions, zones &amp; conceptual fiber backbone</p>
+        <p class="brand-sub" id="brand-stats">21 Regions &middot; 25 DC Sites &middot; 8 Subsea Cables</p>
       </div>
     </div>
 
     <div class="top-actions">
       <button class="nav-btn" id="open-hierarchy-btn" type="button">Hierarchy Guide</button>
-      <button class="nav-btn accent" id="open-quiz-btn" type="button">Quiz Challenge</button>
       <span class="powered-pill">Powered by <span class="g-brand" aria-label="Antigravity"><span class="gb">A</span><span class="gr">n</span><span class="gy">t</span><span class="gb">i</span><span class="gg">g</span><span class="gr">r</span><span class="gb">a</span><span class="gy">v</span><span class="gg">i</span><span class="gr">t</span><span class="gb">y</span></span></span>
       <span class="sync-pill">
         <span class="sync-dot local" id="sync-dot"></span>
@@ -39,11 +38,11 @@
 
   <main class="workspace">
     <!-- Left / Primary Interactive Map -->
-    <section class="map-pane" aria-label="Interactive Google Cloud regions map">
+    <section class="map-pane" aria-label="Interactive Google Cloud infrastructure map">
       <div class="map-toolbar">
-        <input class="search-input" id="region-search" type="search" placeholder="Search region or city (e.g. us-west1, Tokyo)..." autocomplete="off" />
+        <input class="search-input" id="region-search" type="search" placeholder="Search region, DC city, or cable..." autocomplete="off" />
         <div class="chip-row" id="continent-filters" role="group" aria-label="Filter by continent">
-          <button class="chip active" type="button" data-continent="ALL">All (21)</button>
+          <button class="chip active" type="button" data-continent="ALL">All</button>
           <button class="chip" type="button" data-continent="NA">NA</button>
           <button class="chip" type="button" data-continent="EU">EU</button>
           <button class="chip" type="button" data-continent="APAC">APAC</button>
@@ -51,62 +50,60 @@
           <button class="chip" type="button" data-continent="MEA">MEA</button>
           <button class="chip" type="button" data-continent="SAVED">★ Saved</button>
         </div>
-        <div class="toggle-row">
-          <button class="chip active" id="toggle-backbone-btn" type="button">Fiber Backbone</button>
+        <div class="toggle-row" role="group" aria-label="Toggle map layers">
+          <button class="chip active" id="toggle-regions-btn" type="button">● Regions</button>
+          <button class="chip active" id="toggle-dcs-btn" type="button">◆ Data Centers</button>
+          <button class="chip active" id="toggle-cables-btn" type="button">〰 Subsea Cables</button>
+          <button class="chip" id="toggle-backbone-btn" type="button">┄ Backbone</button>
           <button class="chip" id="toggle-measure-btn" type="button">Measure RTT</button>
         </div>
       </div>
 
-      <div id="map" role="application" aria-label="World map of Google Cloud regions"></div>
+      <div id="map" role="application" aria-label="World map of Google Cloud regions, data centers, and subsea cables"></div>
+
+      <!-- Compact Layer Legend -->
+      <div class="map-legend" id="map-legend" aria-label="Map legend">
+        <span><i class="lg-dot"></i>Region</span>
+        <span><i class="lg-dc op"></i>DC Operational</span>
+        <span><i class="lg-dc dev"></i>DC In Dev</span>
+        <span><i class="lg-cable"></i>Subsea Cable</span>
+      </div>
 
       <!-- Latency Measurement HUD -->
       <div class="measure-banner hidden" id="measure-banner">
-        <div id="measure-text">Select Region A on the map to measure conceptual fiber RTT.</div>
+        <div id="measure-text">Click Region A on the map to measure conceptual fiber RTT.</div>
         <button class="chip" id="clear-measure-btn" type="button">Clear</button>
       </div>
 
       <div class="map-disclaimer">
-        Public GCP region names, cities &amp; zone suffixes only. Marker pins show city centers (not exact data center addresses). Fiber lines &amp; RTT are conceptual estimates.
+        Public city/metro locations only — no street addresses or internal cluster maps. Cable routes &amp; RTT values are conceptual.
       </div>
     </section>
 
-    <!-- Right / Bottom Region Inspector & Study Notes -->
-    <aside class="inspector" id="inspector" aria-label="Selected region details and study notes">
+    <!-- Right / Bottom Unified Inspector -->
+    <aside class="inspector" id="inspector" aria-label="Selected infrastructure details and study notes">
       <div class="inspector-head">
         <div>
           <div class="region-meta-line">
-            <span class="region-badge" id="ins-continent">North America</span>
-            <span class="hub-badge hidden" id="ins-hub">Core Hub</span>
+            <span class="region-badge" id="ins-badge">North America</span>
+            <span class="status-badge hidden" id="ins-status">Operational</span>
           </div>
-          <h2 class="region-code" id="ins-code">us-west1</h2>
-          <p class="region-city" id="ins-city">The Dalles, Oregon, USA</p>
+          <h2 class="region-code" id="ins-title">us-west1</h2>
+          <p class="region-city" id="ins-subtitle">The Dalles, Oregon, USA</p>
         </div>
         <button class="bookmark-btn" id="ins-bookmark-btn" type="button" aria-pressed="false">☆ Save</button>
       </div>
 
       <p class="region-note" id="ins-note"></p>
 
-      <div class="panel-block">
-        <div class="block-head">
-          <h3>Standard Zones</h3>
-          <span class="mono-muted" id="ins-zone-count">3 zones</span>
-        </div>
-        <div class="zone-grid" id="ins-zones"></div>
-        <p class="zone-tip" id="zone-tip">Tap a zone to see how failure domains isolate outages.</p>
-      </div>
+      <!-- Dynamic Type-Specific Body (Region / DC / Cable) -->
+      <div id="ins-dynamic"></div>
 
+      <!-- Shared Live Study Notes -->
       <div class="panel-block">
         <div class="block-head">
-          <h3>Quick RTT from <span class="mono" id="ins-rtt-from">us-west1</span></h3>
-          <span class="mono-muted">Conceptual est.</span>
-        </div>
-        <div class="rtt-list" id="ins-rtt-list"></div>
-      </div>
-
-      <div class="panel-block">
-        <div class="block-head">
-          <h3>Study Notes</h3>
-          <a class="doc-link" href="https://cloud.google.com/compute/docs/regions-zones" target="_blank" rel="noopener noreferrer">Official GCP Docs ↗</a>
+          <h3>Notes</h3>
+          <a class="doc-link" id="ins-doc-link" href="https://cloud.google.com/compute/docs/regions-zones" target="_blank" rel="noopener noreferrer">Official Docs ↗</a>
         </div>
 
         <form class="note-form" id="note-form" autocomplete="off">
@@ -120,8 +117,8 @@
               <option value="general">General</option>
             </select>
           </div>
-          <textarea id="note-text" placeholder="Add a study note, VPC tip, or architecture takeaway for this region..." maxlength="400" required></textarea>
-          <button class="submit-btn" type="submit" id="save-note-btn">Save Study Note</button>
+          <textarea id="note-text" placeholder="Add a note about this region, campus, or subsea cable..." maxlength="400" required></textarea>
+          <button class="submit-btn" type="submit" id="save-note-btn">Save Note</button>
         </form>
 
         <div class="notes-list" id="notes-list"></div>
@@ -135,41 +132,12 @@
       <div class="modal-head">
         <div>
           <h2 class="modal-title" id="hierarchy-title">How Google Cloud Infrastructure Stacks</h2>
-          <p class="modal-sub">Click any layer to learn what lives there and how failover works.</p>
+          <p class="modal-sub">Click any layer to learn what lives there and how traffic &amp; failover work.</p>
         </div>
         <button class="nav-btn" id="close-hierarchy-btn" type="button">Close</button>
       </div>
       <div class="hierarchy-stack" id="hierarchy-stack"></div>
       <div class="hierarchy-detail" id="hierarchy-detail"></div>
-    </div>
-  </div>
-
-  <!-- Quiz Challenge Modal -->
-  <div class="modal-backdrop" id="quiz-modal" role="dialog" aria-modal="true" aria-labelledby="quiz-title">
-    <div class="modal-card">
-      <div class="modal-head">
-        <div>
-          <h2 class="modal-title" id="quiz-title">Cloud Networking Quiz</h2>
-          <p class="modal-sub">Test your knowledge of GCP regions, RTT latency, and architecture layers.</p>
-        </div>
-        <button class="nav-btn" id="close-quiz-btn" type="button">Close</button>
-      </div>
-
-      <div class="quiz-controls">
-        <div class="chip-row" id="quiz-modes">
-          <button class="chip active" type="button" data-qmode="region">Regions &amp; Cities</button>
-          <button class="chip" type="button" data-qmode="latency">Latency Pick</button>
-          <button class="chip" type="button" data-qmode="hierarchy">Zones &amp; VPC</button>
-        </div>
-        <input class="search-input small" id="quiz-player-name" type="text" placeholder="Your name" maxlength="40" />
-      </div>
-
-      <div class="quiz-stage" id="quiz-stage"></div>
-
-      <div class="leaderboard">
-        <h4>Leaderboard (Top Scores)</h4>
-        <ol class="score-list" id="score-list"></ol>
-      </div>
     </div>
   </div>
 
