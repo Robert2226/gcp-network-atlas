@@ -1,35 +1,35 @@
-import { createSnowEngine } from './snow-launch.js';
-import { celebrate, getSavedName, setSavedName, showToast } from './feedback.js';
-import { createStore, getMyReactionsMap, getMyVotesMap, parseTimeToMinutes } from './store.js';
-import { createHalfDomeGame } from './game-halfdome.js';
+import {
+  BACKBONE_ROUTES,
+  CONTINENTS,
+  GCP_REGIONS,
+  HIERARCHY_LAYERS,
+  estimateFiberRttMs,
+  haversineKm
+} from './gcp-data.js';
+import {
+  createAtlasStore,
+  getSavedName,
+  getUpvotedNotesMap,
+  setSavedName
+} from './atlas-store.js';
+import { buildQuizQuestions } from './atlas-quiz.js';
 
-const TARGET_TIME = new Date('2026-12-30T05:30:00-08:00').getTime();
+const regionById = Object.fromEntries(GCP_REGIONS.map((r) => [r.id, r]));
 
-const REACTION_META = [
-  { key: 'heart', emoji: '❤️', label: 'Love' },
-  { key: 'snow', emoji: '❄️', label: 'Snowy' },
-  { key: 'tree', emoji: '🎄', label: 'Festive' },
-  { key: 'hands', emoji: '🙌', label: 'Count me in' }
-];
-
-const WMO_MAP = {
-  0: ['Clear sky', 'sun'], 1: ['Mainly clear', 'sun'], 2: ['Partly cloudy', 'cloud'],
-  3: ['Overcast', 'cloud'], 45: ['Valley fog', 'cloud'], 48: ['Rime fog', 'cloud'],
-  51: ['Light drizzle', 'rain'], 53: ['Drizzle', 'rain'], 55: ['Dense drizzle', 'rain'],
-  61: ['Light rain', 'rain'], 63: ['Rain', 'rain'], 65: ['Heavy rain', 'rain'],
-  66: ['Freezing rain', 'snow'], 67: ['Heavy freezing rain', 'snow'],
-  71: ['Light snow', 'snow'], 73: ['Snowing', 'snow'], 75: ['Heavy snow', 'snow'],
-  77: ['Snow grains', 'snow'], 80: ['Rain showers', 'rain'], 81: ['Showers', 'rain'],
-  82: ['Heavy showers', 'rain'], 85: ['Snow showers', 'snow'], 86: ['Heavy snow showers', 'snow'],
-  95: ['Thunderstorm', 'cloud']
+let store = null;
+let atlasState = {
+  mode: 'local',
+  notes: [],
+  scores: [],
+  bookmarks: []
 };
 
-const WEATHER_ICONS = {
-  sun: '<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>',
-  cloud: '<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>',
-  rain: '<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 13v8M8 13v8M12 15v8M20 16.58A5 5 0 0 0 18 7h-1.26A8 8 0 1 0 4 15.25"/></svg>',
-  snow: '<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 17.58A5 5 0 0 0 18 8h-1.26A8 8 0 1 0 4 16.25"/><path d="M8 16h.01M8 20h.01M12 18h.01M12 22h.01M16 16h.01M16 20h.01"/></svg>'
-};
+let selectedRegionId = 'us-west1';
+let continentFilter = 'ALL';
+let searchQuery = '';
+let showBackbone = true;
+let measureMode = false;
+let measurePair = [];
 
 function esc(str) {
   return String(str || '').replace(/[&<>"']/g, (ch) => ({
@@ -37,676 +37,525 @@ function esc(str) {
   }[ch]));
 }
 
-function formatClock(isoString) {
-  if (!isoString) return '--';
-  const d = new Date(isoString);
-  if (Number.isNaN(d.getTime())) return '--';
-  return d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+let toastTimer = null;
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
 }
 
 /* ========================
- * SNOW LAUNCH CONTROLS
+ * LEAFLET DARK NOC MAP
  * ======================== */
-const snowEngine = createSnowEngine(document.getElementById('snow-canvas'));
-const replaySnowBtn = document.getElementById('replay-snow-btn');
-const toggleSnowBtn = document.getElementById('toggle-snow-btn');
+const map = L.map('map', {
+  center: [24, 12],
+  zoom: 2,
+  minZoom: 2,
+  maxZoom: 8,
+  worldCopyJump: true,
+  zoomControl: false
+});
 
-function syncSnowButtonLabel() {
-  toggleSnowBtn.textContent = snowEngine.isPaused() ? 'Resume Snow' : 'Pause Snow';
+L.control.zoom({ position: 'bottomright' }).addTo(map);
+
+L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}', {
+  attribution: 'Tiles &copy; Esri &mdash; Esri, DeLorme, NAVTEQ',
+  maxZoom: 16
+}).addTo(map);
+
+L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}', {
+  maxZoom: 16,
+  opacity: 0.65
+}).addTo(map);
+
+const backboneLayer = L.layerGroup().addTo(map);
+const markersLayer = L.layerGroup().addTo(map);
+const measureLayer = L.layerGroup().addTo(map);
+
+function buildGeodesicPoints(a, b, steps = 28) {
+  const pts = [];
+  const toRad = (d) => (d * Math.PI) / 180;
+  const toDeg = (r) => (r * 180) / Math.PI;
+
+  const lat1 = toRad(a.lat);
+  const lng1 = toRad(a.lng);
+  const lat2 = toRad(b.lat);
+  const lng2 = toRad(b.lng);
+
+  const d = 2 * Math.asin(Math.sqrt(
+    Math.sin((lat2 - lat1) / 2) ** 2 +
+    Math.cos(lat1) * Math.cos(lat2) * Math.sin((lng2 - lng1) / 2) ** 2
+  ));
+
+  if (d === 0) return [[a.lat, a.lng], [b.lat, b.lng]];
+
+  for (let i = 0; i <= steps; i++) {
+    const f = i / steps;
+    const A = Math.sin((1 - f) * d) / Math.sin(d);
+    const B = Math.sin(f * d) / Math.sin(d);
+    const x = A * Math.cos(lat1) * Math.cos(lng1) + B * Math.cos(lat2) * Math.cos(lng2);
+    const y = A * Math.cos(lat1) * Math.sin(lng1) + B * Math.cos(lat2) * Math.sin(lng2);
+    const z = A * Math.sin(lat1) + B * Math.sin(lat2);
+    const lat = toDeg(Math.atan2(z, Math.sqrt(x * x + y * y)));
+    let lng = toDeg(Math.atan2(y, x));
+    // Prevent horizontal world-wrap zigzags inside a single segment
+    if (i > 0) {
+      const prevLng = pts[i - 1][1];
+      while (lng - prevLng > 180) lng -= 360;
+      while (prevLng - lng > 180) lng += 360;
+    }
+    pts.push([lat, lng]);
+  }
+  return pts;
 }
-syncSnowButtonLabel();
 
-replaySnowBtn.addEventListener('click', () => {
-  snowEngine.triggerLaunch();
-  syncSnowButtonLabel();
-  showToast('Fresh Yosemite snow flurry!', 'celebrate');
-});
+function renderBackbone() {
+  backboneLayer.clearLayers();
+  if (!showBackbone) return;
 
-toggleSnowBtn.addEventListener('click', () => {
-  snowEngine.setPaused(!snowEngine.isPaused());
-  syncSnowButtonLabel();
-});
+  for (const [idA, idB] of BACKBONE_ROUTES) {
+    const a = regionById[idA];
+    const b = regionById[idB];
+    if (!a || !b) continue;
+    const pts = buildGeodesicPoints(a, b, 24);
+    L.polyline(pts, {
+      color: '#38bdf8',
+      weight: 1.4,
+      opacity: 0.38,
+      dashArray: '4 6',
+      interactive: false
+    }).addTo(backboneLayer);
+  }
+}
 
-/* ========================
- * COUNTDOWN & LIVE WEATHER
- * ======================== */
-function updateCountdown() {
-  const diff = TARGET_TIME - Date.now();
-  const body = document.getElementById('countdown-body');
-  if (diff <= 0) {
-    body.innerHTML = '<div class="cd-live-msg">It’s Yosemite Day! Have the best time.</div>';
+function renderMeasureLine() {
+  measureLayer.clearLayers();
+  const banner = document.getElementById('measure-banner');
+  const text = document.getElementById('measure-text');
+
+  if (!measureMode && measurePair.length === 0) {
+    banner.classList.add('hidden');
     return;
   }
-  const d = Math.floor(diff / 86400000);
-  const h = Math.floor((diff % 86400000) / 3600000);
-  const m = Math.floor((diff % 3600000) / 60000);
-  const s = Math.floor((diff % 60000) / 1000);
-  const pad = (n) => String(n).padStart(2, '0');
-  const elDays = document.getElementById('cd-days');
-  if (!elDays) return;
-  elDays.textContent = d;
-  document.getElementById('cd-hours').textContent = pad(h);
-  document.getElementById('cd-mins').textContent = pad(m);
-  document.getElementById('cd-secs').textContent = pad(s);
+
+  banner.classList.remove('hidden');
+
+  if (measurePair.length === 0) {
+    text.textContent = 'Click Region A on the map to measure conceptual fiber RTT.';
+    return;
+  }
+  if (measurePair.length === 1) {
+    text.innerHTML = `Origin: <strong class="mono">${esc(measurePair[0])}</strong> — now click Region B on the map.`;
+    return;
+  }
+
+  const a = regionById[measurePair[0]];
+  const b = regionById[measurePair[1]];
+  if (!a || !b) return;
+
+  const km = Math.round(haversineKm(a, b));
+  const mi = Math.round(km * 0.621371);
+  const rtt = estimateFiberRttMs(a, b);
+  const tip = rtt < 25
+    ? 'Great for tight sync services / dual-region.'
+    : rtt < 80
+      ? 'Use caching or async replication across regions.'
+      : 'Use Cloud CDN & multi-region read replicas near users.';
+
+  text.innerHTML =
+    `<strong class="mono">${esc(a.id)}</strong> ↔ <strong class="mono">${esc(b.id)}</strong> · ` +
+    `<strong>~${rtt} ms</strong> RTT (${km.toLocaleString()} km / ${mi.toLocaleString()} mi) — ${tip}`;
+
+  const pts = buildGeodesicPoints(a, b, 32);
+  L.polyline(pts, {
+    color: '#fbbc05',
+    weight: 3,
+    opacity: 0.9,
+    interactive: false
+  }).addTo(measureLayer);
 }
-updateCountdown();
-setInterval(updateCountdown, 1000);
 
-async function loadWeather() {
-  try {
-    const url = 'https://api.open-meteo.com/v1/forecast?latitude=37.7456&longitude=-119.5936&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=America%2FLos_Angeles';
-    const res = await fetch(url);
-    if (!res.ok) throw new Error('Weather unavailable');
-    const data = await res.json();
-    const cur = data.current || {};
-    const daily = data.daily || {};
-    const wmo = WMO_MAP[cur.weather_code] || ['Mountain weather', 'cloud'];
+function matchesFilter(r) {
+  if (continentFilter === 'SAVED' && !atlasState.bookmarks.includes(r.id)) return false;
+  if (continentFilter !== 'ALL' && continentFilter !== 'SAVED' && r.continent !== continentFilter) return false;
+  if (searchQuery) {
+    const q = searchQuery.toLowerCase();
+    const hay = `${r.id} ${r.city} ${r.country} ${r.zones.join(' ')}`.toLowerCase();
+    return hay.includes(q);
+  }
+  return true;
+}
 
-    document.getElementById('wx-temp').textContent = `${Math.round(cur.temperature_2m)}°F`;
-    document.getElementById('wx-desc').textContent = `${wmo[0]} · Feels ${Math.round(cur.apparent_temperature)}°`;
-    document.getElementById('wx-icon').innerHTML = WEATHER_ICONS[wmo[1]] || WEATHER_ICONS.cloud;
+function renderMarkers() {
+  markersLayer.clearLayers();
+  const visible = GCP_REGIONS.filter(matchesFilter);
 
-    const hi = daily.temperature_2m_max ? Math.round(daily.temperature_2m_max[0]) : '--';
-    const lo = daily.temperature_2m_min ? Math.round(daily.temperature_2m_min[0]) : '--';
-    const precip = daily.precipitation_probability_max ? daily.precipitation_probability_max[0] : null;
-    const wind = cur.wind_speed_10m !== undefined ? Math.round(cur.wind_speed_10m) : '--';
-    const sunsetStr = daily.sunset ? formatClock(daily.sunset[0]) : '--';
+  for (const r of visible) {
+    const color = CONTINENTS[r.continent]?.color || '#4285f4';
+    const isSelected = r.id === selectedRegionId || measurePair.includes(r.id);
+    const size = r.hub ? 20 : 16;
 
-    document.getElementById('wx-meta').innerHTML =
-      `<span>High / Low: <strong>${hi}° / ${lo}°</strong></span>` +
-      `<span>Wind: <strong>${wind} mph</strong></span>` +
-      (precip !== null ? `<span>Precip: <strong>${precip}%</strong></span>` : '') +
-      `<span>Sunset: <strong>${esc(sunsetStr)}</strong></span>`;
-  } catch {
-    document.getElementById('wx-desc').textContent = 'Check NOAA Weather link below';
-    document.getElementById('wx-updated').textContent = 'Offline';
+    const icon = L.divIcon({
+      className: 'gcp-pin-wrap',
+      html: `<div class="gcp-pin ${r.hub ? 'hub' : ''} ${isSelected ? 'selected' : ''}" style="--pin-color:${color}"></div>`,
+      iconSize: [size, size],
+      iconAnchor: [size / 2, size / 2]
+    });
+
+    const marker = L.marker([r.lat, r.lng], { icon })
+      .bindTooltip(`${r.id} · ${r.city}`, {
+        direction: 'top',
+        offset: [0, -10],
+        className: 'noc-tooltip'
+      })
+      .on('click', () => handleRegionClick(r.id));
+
+    marker.addTo(markersLayer);
   }
 }
-loadWeather();
+
+function handleRegionClick(id) {
+  selectedRegionId = id;
+  if (measureMode) {
+    if (measurePair.length >= 2) measurePair = [id];
+    else if (!measurePair.includes(id)) measurePair.push(id);
+    renderMeasureLine();
+  }
+  renderMarkers();
+  renderInspector();
+}
 
 /* ========================
- * SMOOTH POSTCARD SCROLLING
+ * INSPECTOR & STUDY NOTES
  * ======================== */
-document.querySelectorAll('[data-scroll-to]').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    const target = document.querySelector(btn.dataset.scrollTo);
-    if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  });
-});
-
-/* ========================
- * APP STATE & RENDERING
- * ======================== */
-let store = null;
-let appState = {
-  mode: 'local',
-  ideas: [],
-  comments: [],
-  gear: [],
-  broadcast: null,
-  photoAlbumUrl: '',
-  scores: []
-};
-let sortMode = 'schedule';
-
-const syncDot = document.getElementById('sync-dot');
-const syncLabel = document.getElementById('sync-label');
-const cardsList = document.getElementById('cards-list');
-const commentsList = document.getElementById('comments-list');
-const gearList = document.getElementById('gear-list');
-const readinessProgress = document.getElementById('readiness-progress');
-const scoreListEl = document.getElementById('score-list');
-
 function renderSyncStatus() {
-  if (appState.mode === 'firebase') {
-    syncDot.className = 'sync-dot';
-    syncLabel.textContent = 'Live Family Sync';
+  const dot = document.getElementById('sync-dot');
+  const label = document.getElementById('sync-label');
+  if (atlasState.mode === 'firebase') {
+    dot.className = 'sync-dot';
+    label.textContent = 'Live Atlas Sync';
   } else {
-    syncDot.className = 'sync-dot local';
-    syncLabel.textContent = 'Interactive Preview (Local)';
+    dot.className = 'sync-dot local';
+    label.textContent = 'Local Preview';
   }
 }
 
-function renderBroadcast() {
-  const b = appState.broadcast || {};
-  document.getElementById('broadcast-text').textContent =
-    b.message || 'Roll-out set for Wed, Dec 30 at 5:30 AM from Ripon!';
-  document.getElementById('broadcast-author').textContent =
-    b.author ? `— ${b.author}` : '';
-}
+function renderInspector() {
+  const r = regionById[selectedRegionId] || GCP_REGIONS[0];
+  const cont = CONTINENTS[r.continent];
+  const saved = atlasState.bookmarks.includes(r.id);
 
-function renderPhotoButton() {
-  const label = document.getElementById('trip-photos-label');
-  const openLink = document.getElementById('photos-open-link');
-  const urlInput = document.getElementById('photos-url-input');
-  const url = appState.photoAlbumUrl || '';
-  if (url) {
-    label.textContent = 'Trip Photos ↗';
-    openLink.href = url;
-    openLink.style.display = 'inline-flex';
-  } else {
-    label.textContent = 'Add Trip Photos';
-    openLink.style.display = 'none';
-  }
-  if (document.activeElement !== urlInput) {
-    urlInput.value = url;
-  }
-}
+  document.getElementById('ins-continent').textContent = cont ? cont.label : r.continent;
+  document.getElementById('ins-hub').classList.toggle('hidden', !r.hub);
+  document.getElementById('ins-code').textContent = r.id;
+  document.getElementById('ins-city').textContent = `${r.city}, ${r.country}`;
+  document.getElementById('ins-note').textContent = r.note;
+  document.getElementById('ins-zone-count').textContent = `${r.zones.length} zones`;
+  document.getElementById('ins-rtt-from').textContent = r.id;
 
-function renderGear() {
-  const items = appState.gear || [];
-  const doneCount = items.filter((g) => g.checked).length;
-  readinessProgress.textContent = `${doneCount} / ${items.length} ready`;
+  const bmBtn = document.getElementById('ins-bookmark-btn');
+  bmBtn.textContent = saved ? '★ Saved' : '☆ Save';
+  bmBtn.classList.toggle('saved', saved);
+  bmBtn.setAttribute('aria-pressed', String(saved));
 
-  gearList.innerHTML = items.map((g) => `
-    <div class="gear-item ${g.checked ? 'checked' : ''}">
-      <button class="gear-toggle" type="button" data-gear-toggle="${esc(g.id)}">
-        <span class="gear-box">${g.checked ? '✓' : ''}</span>
-        <span class="gear-label">${esc(g.label)}</span>
-      </button>
-      ${g.claimedBy ? `<span class="gear-claim">${esc(g.claimedBy)}</span>` : ''}
-      <button class="icon-btn del" type="button" data-gear-del="${esc(g.id)}" title="Remove item" style="padding:3px 8px;min-height:26px;">×</button>
+  // Standard Zones
+  const zonesEl = document.getElementById('ins-zones');
+  zonesEl.innerHTML = r.zones.map((z) =>
+    `<button class="zone-card" type="button" data-zone="${esc(z)}">${esc(z)}</button>`
+  ).join('');
+  zonesEl.querySelectorAll('[data-zone]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      zonesEl.querySelectorAll('.zone-card').forEach((b) => b.classList.toggle('active', b === btn));
+      document.getElementById('zone-tip').innerHTML =
+        `<strong class="mono">${esc(btn.dataset.zone)}</strong> is a single failure domain (independent power, cooling &amp; networking) inside <strong class="mono">${esc(r.id)}</strong>.`;
+    });
+  });
+
+  // Quick RTT peers (nearest 3 + farthest 1)
+  const others = GCP_REGIONS
+    .filter((o) => o.id !== r.id)
+    .map((o) => ({ region: o, rtt: estimateFiberRttMs(r, o) }))
+    .sort((a, b) => a.rtt - b.rtt);
+  const picks = [...others.slice(0, 3), others[others.length - 1]].filter(Boolean);
+
+  const rttList = document.getElementById('ins-rtt-list');
+  rttList.innerHTML = picks.map((p) => `
+    <div class="rtt-row" data-jump="${esc(p.region.id)}" title="Click to inspect & draw route">
+      <span><strong class="mono">${esc(p.region.id)}</strong> <span style="color:var(--text-muted);font-size:0.74rem;">${esc(p.region.city)}</span></span>
+      <span class="rtt-ms">~${p.rtt} ms</span>
     </div>
   `).join('');
-
-  gearList.querySelectorAll('[data-gear-toggle]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const name = getSavedName() || 'Family';
-      const item = appState.gear.find((g) => g.id === btn.dataset.gearToggle);
-      const willCheck = item && !item.checked;
-      await store.toggleGearItem(btn.dataset.gearToggle, name);
-      if (willCheck) celebrate('gear', name);
+  rttList.querySelectorAll('[data-jump]').forEach((row) => {
+    row.addEventListener('click', () => {
+      measurePair = [r.id, row.dataset.jump];
+      measureMode = true;
+      document.getElementById('toggle-measure-btn').classList.add('active');
+      renderMeasureLine();
+      renderMarkers();
     });
   });
 
-  gearList.querySelectorAll('[data-gear-del]').forEach((btn) => {
-    btn.addEventListener('click', () => store.deleteGearItem(btn.dataset.gearDel));
-  });
+  renderNotes(r.id);
 }
 
-function getSortedIdeas() {
-  const list = [...(appState.ideas || [])];
-  if (sortMode === 'votes') {
-    return list.sort((a, b) => (Number(b.votes) || 0) - (Number(a.votes) || 0));
-  }
-  return list.sort((a, b) => {
-    const ma = a.orderHint ?? parseTimeToMinutes(a.time);
-    const mb = b.orderHint ?? parseTimeToMinutes(b.time);
-    if (ma !== mb) return ma - mb;
-    return (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0);
-  });
-}
+function renderNotes(regionId) {
+  const list = (atlasState.notes || [])
+    .filter((n) => n.regionId === regionId)
+    .sort((a, b) => (Number(b.upvotes) || 0) - (Number(a.upvotes) || 0));
 
-function renderIdeas() {
-  const list = getSortedIdeas();
-  const myVotes = getMyVotesMap();
+  const upvoted = getUpvotedNotesMap();
+  const container = document.getElementById('notes-list');
 
   if (!list.length) {
-    cardsList.innerHTML =
-      '<div class="glass empty-state">' +
-        '<p>No ideas on the board yet — be the first to drop one!</p>' +
-        '<button class="btn-gold" type="button" id="empty-idea-btn">+ Drop an Idea</button>' +
-      '</div>';
-    document.getElementById('empty-idea-btn')?.addEventListener('click', openNewIdea);
+    container.innerHTML = `<p class="zone-tip">No study notes for <span class="mono">${esc(regionId)}</span> yet — add your first takeaway above.</p>`;
     return;
   }
 
-  cardsList.innerHTML = list.map((item) => {
-    const initial = (item.addedBy || 'F').trim().charAt(0).toUpperCase() || 'F';
-    const votes = Number(item.votes) || 0;
-    const voted = Boolean(myVotes[item.id]);
-    const votersText = Array.isArray(item.voters) && item.voters.length
-      ? item.voters.slice(0, 4).join(', ') + (item.voters.length > 4 ? ` +${item.voters.length - 4}` : '')
-      : '';
+  container.innerHTML = list.map((n) => `
+    <article class="note-card">
+      <div class="note-card-top">
+        <span class="cat-tag">${esc(n.category)}</span>
+        <span style="font-size:0.72rem;color:var(--text-muted);">${esc(n.author)}</span>
+      </div>
+      <p class="note-body">${esc(n.text)}</p>
+      <div class="note-foot">
+        <button class="mini-btn ${upvoted[n.id] ? 'active' : ''}" type="button" data-note-vote="${esc(n.id)}">▲ ${Number(n.upvotes) || 0}</button>
+        <button class="mini-btn del" type="button" data-note-del="${esc(n.id)}">Delete</button>
+      </div>
+    </article>
+  `).join('');
 
-    return `
-      <article class="glass idea-card">
-        <button class="vote-btn ${voted ? 'voted' : ''}" type="button" data-vote-idea="${esc(item.id)}" data-tooltip="Upvote" aria-label="Upvote" aria-pressed="${voted}" title="Upvote">
-          <span class="vote-arrow">▲</span>
-          <span class="vote-count">${votes}</span>
-        </button>
-        <div>
-          <div class="idea-top">
-            ${item.time ? `<span class="time-pill">${esc(item.time)}</span>` : ''}
-            <h3 class="idea-title">${esc(item.title)}</h3>
-          </div>
-          ${item.why ? `<p class="idea-why">${esc(item.why)}</p>` : ''}
-          <div class="idea-meta-row">
-            <div class="idea-meta">
-              <span class="avatar-dot">${esc(initial)}</span>
-              <span>Added by ${esc(item.addedBy || 'Family')}</span>
-            </div>
-            ${votersText ? `<span class="voters-tag">Liked by ${esc(votersText)}</span>` : ''}
-          </div>
-        </div>
-        <div class="card-actions">
-          <button class="icon-btn" type="button" data-edit-idea="${esc(item.id)}">Edit</button>
-          <button class="icon-btn del" type="button" data-del-idea="${esc(item.id)}">Delete</button>
-        </div>
-      </article>
-    `;
-  }).join('');
-
-  cardsList.querySelectorAll('[data-vote-idea]').forEach((btn) => {
+  container.querySelectorAll('[data-note-vote]').forEach((btn) => {
+    btn.addEventListener('click', () => store.toggleNoteUpvote(btn.dataset.noteVote));
+  });
+  container.querySelectorAll('[data-note-del]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      const voter = getSavedName() || 'Family';
-      const added = await store.toggleIdeaVote(btn.dataset.voteIdea, voter);
-      if (added) celebrate('vote', voter);
+      if (!confirm('Delete this study note?')) return;
+      await store.deleteNote(btn.dataset.noteDel);
+      showToast('Note deleted');
     });
-  });
-
-  cardsList.querySelectorAll('[data-edit-idea]').forEach((btn) => {
-    btn.addEventListener('click', () => openEditIdea(btn.dataset.editIdea));
-  });
-
-  cardsList.querySelectorAll('[data-del-idea]').forEach((btn) => {
-    btn.addEventListener('click', () => handleDeleteIdea(btn.dataset.delIdea));
   });
 }
 
-function renderComments() {
-  const list = [...(appState.comments || [])].sort(
-    (a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0)
-  );
-  const myReacts = getMyReactionsMap();
+/* ========================
+ * HIERARCHY MODAL
+ * ======================== */
+const hierarchyModal = document.getElementById('hierarchy-modal');
+const hierarchyStack = document.getElementById('hierarchy-stack');
+const hierarchyDetail = document.getElementById('hierarchy-detail');
 
-  if (!list.length) {
-    commentsList.innerHTML =
-      '<div class="glass empty-state">' +
-        '<p>No comments yet — drop a quick note or question anytime.</p>' +
-        '<button class="btn-outline" type="button" id="empty-comment-btn">+ Add a Comment</button>' +
-      '</div>';
-    document.getElementById('empty-comment-btn')?.addEventListener('click', openNewComment);
-    return;
-  }
+function renderHierarchy(activeIdx = 0) {
+  hierarchyStack.innerHTML = HIERARCHY_LAYERS.map((l, i) => `
+    <button class="layer-btn ${i === activeIdx ? 'active' : ''}" type="button" style="--layer-color:${l.color}" data-layer="${i}">
+      ${esc(l.level)}
+    </button>
+  `).join('');
 
-  commentsList.innerHTML = list.map((c) => {
-    const initial = (c.name || 'F').trim().charAt(0).toUpperCase() || 'F';
-    const reactionsHtml = REACTION_META.map((r) => {
-      const count = Number(c.reactions?.[r.key]) || 0;
-      const active = Boolean(myReacts[`${c.id}:${r.key}`]);
-      return `
-        <button class="react-btn ${active ? 'active' : ''}" type="button" data-react-id="${esc(c.id)}" data-react-key="${r.key}" title="${r.label}" aria-pressed="${active}">
-          <span>${r.emoji}</span>
-          ${count > 0 ? `<span>${count}</span>` : ''}
-        </button>
-      `;
-    }).join('');
+  const cur = HIERARCHY_LAYERS[activeIdx];
+  hierarchyDetail.innerHTML =
+    `<div style="color:${cur.color};font-weight:700;margin-bottom:4px;">${esc(cur.level)}</div>` +
+    `<p style="margin-bottom:6px;">${esc(cur.summary)}</p>` +
+    `<div class="mono-muted">Examples: ${esc(cur.example)}</div>`;
 
-    return `
-      <article class="glass idea-card comment-card">
-        <div>
-          <p class="comment-text">${esc(c.text)}</p>
-          <div class="idea-meta">
-            <span class="avatar-dot">${esc(initial)}</span>
-            <span>${esc(c.name || 'Family')}${c.date ? ' &middot; ' + esc(c.date) : ''}</span>
-          </div>
-          <div class="reaction-bar">${reactionsHtml}</div>
-        </div>
-        <div class="card-actions">
-          <button class="icon-btn" type="button" data-edit-comment="${esc(c.id)}">Edit</button>
-          <button class="icon-btn del" type="button" data-del-comment="${esc(c.id)}">Delete</button>
-        </div>
-      </article>
-    `;
-  }).join('');
-
-  commentsList.querySelectorAll('[data-react-id]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const added = await store.toggleCommentReaction(btn.dataset.reactId, btn.dataset.reactKey);
-      if (added) celebrate('reaction', getSavedName() || 'friend');
-    });
-  });
-
-  commentsList.querySelectorAll('[data-edit-comment]').forEach((btn) => {
-    btn.addEventListener('click', () => openEditComment(btn.dataset.editComment));
-  });
-
-  commentsList.querySelectorAll('[data-del-comment]').forEach((btn) => {
-    btn.addEventListener('click', () => handleDeleteComment(btn.dataset.delComment));
+  hierarchyStack.querySelectorAll('[data-layer]').forEach((btn) => {
+    btn.addEventListener('click', () => renderHierarchy(Number(btn.dataset.layer)));
   });
 }
+
+document.getElementById('open-hierarchy-btn').addEventListener('click', () => {
+  renderHierarchy(0);
+  hierarchyModal.classList.add('open');
+});
+document.getElementById('close-hierarchy-btn').addEventListener('click', () => hierarchyModal.classList.remove('open'));
+hierarchyModal.addEventListener('click', (e) => {
+  if (e.target === hierarchyModal) hierarchyModal.classList.remove('open');
+});
+
+/* ========================
+ * QUIZ MODAL
+ * ======================== */
+const quizModal = document.getElementById('quiz-modal');
+const quizStage = document.getElementById('quiz-stage');
+const scoreListEl = document.getElementById('score-list');
+const quizNameInput = document.getElementById('quiz-player-name');
+
+let quizMode = 'region';
+let quizQuestions = [];
+let quizIdx = 0;
+let quizCorrect = 0;
 
 function renderLeaderboard() {
-  const scores = appState.scores || [];
+  const scores = atlasState.scores || [];
   if (!scores.length) {
-    scoreListEl.innerHTML = '<li class="score-row"><span>No scores yet — play a round!</span></li>';
+    scoreListEl.innerHTML = '<li class="score-row"><span>No scores yet — run a quiz!</span></li>';
     return;
   }
   scoreListEl.innerHTML = scores.slice(0, 8).map((s, i) => `
     <li class="score-row">
-      <span><strong>#${i + 1}</strong> ${esc(s.name)}</span>
-      <span style="color:var(--gold-bright);font-weight:700;">${esc(s.score)} pts</span>
+      <span><strong>#${i + 1}</strong> ${esc(s.name)} <span style="color:var(--text-muted);">(${esc(s.mode)})</span></span>
+      <span class="mono" style="color:var(--cyan);font-weight:600;">${esc(s.score)}</span>
     </li>
   `).join('');
 }
 
-function renderAll() {
-  renderSyncStatus();
-  renderBroadcast();
-  renderPhotoButton();
-  renderGear();
-  renderIdeas();
-  renderComments();
+function startQuiz() {
+  quizQuestions = buildQuizQuestions(quizMode, 5);
+  quizIdx = 0;
+  quizCorrect = 0;
+  renderQuizQuestion();
+}
+
+function renderQuizQuestion() {
+  if (quizIdx >= quizQuestions.length) {
+    const score = quizCorrect * 200;
+    const player = quizNameInput.value.trim() || getSavedName() || 'Net Engineer';
+    setSavedName(player);
+    quizStage.innerHTML = `
+      <div class="quiz-q">Run complete! ${esc(player)} scored <span class="mono" style="color:var(--cyan);">${score}</span> (${quizCorrect}/${quizQuestions.length} right)</div>
+      <button class="submit-btn" type="button" id="quiz-retry-btn">Play Again</button>
+    `;
+    document.getElementById('quiz-retry-btn').addEventListener('click', startQuiz);
+    store.saveScore({ name: player, score, correct: quizCorrect, total: quizQuestions.length, mode: quizMode });
+    showToast(`Logged ${score} pts for ${player}!`);
+    return;
+  }
+
+  const q = quizQuestions[quizIdx];
+  quizStage.innerHTML = `
+    <div class="mono-muted" style="margin-bottom:6px;">Question ${quizIdx + 1} / ${quizQuestions.length}</div>
+    <div class="quiz-q">${esc(q.prompt)}</div>
+    <div class="quiz-options">
+      ${q.options.map((opt, i) => {
+        const label = typeof opt === 'string' ? opt : opt.label;
+        return `<button class="quiz-opt" type="button" data-opt="${i}">${esc(label)}</button>`;
+      }).join('')}
+    </div>
+    <div class="quiz-feedback" id="quiz-feedback"></div>
+  `;
+
+  quizStage.querySelectorAll('[data-opt]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.opt);
+      const chosen = q.options[idx];
+      const isRight = typeof chosen === 'string' ? chosen === q.answer : Boolean(chosen.correct);
+
+      quizStage.querySelectorAll('[data-opt]').forEach((b, bi) => {
+        b.disabled = true;
+        const optVal = q.options[bi];
+        const ok = typeof optVal === 'string' ? optVal === q.answer : Boolean(optVal.correct);
+        if (ok) b.classList.add('correct');
+        else if (bi === idx) b.classList.add('wrong');
+      });
+
+      if (isRight) quizCorrect += 1;
+      document.getElementById('quiz-feedback').innerHTML =
+        `<strong>${isRight ? 'Correct!' : 'Not quite.'}</strong> ${esc(q.explain || `Answer: ${q.answer}`)} ` +
+        `<button class="mini-btn active" type="button" id="quiz-next-btn" style="margin-left:8px;">Next →</button>`;
+      document.getElementById('quiz-next-btn').addEventListener('click', () => {
+        quizIdx += 1;
+        renderQuizQuestion();
+      });
+    });
+  });
+}
+
+document.getElementById('open-quiz-btn').addEventListener('click', () => {
+  quizNameInput.value = getSavedName();
   renderLeaderboard();
-}
-
-/* ========================
- * COMPOSERS & FORMS
- * ======================== */
-const ideaForm = document.getElementById('idea-form');
-const ideaHeading = document.getElementById('composer-heading');
-const fieldId = document.getElementById('field-id');
-const fieldTime = document.getElementById('field-time');
-const fieldTitle = document.getElementById('field-title');
-const fieldWhy = document.getElementById('field-why');
-const fieldBy = document.getElementById('field-by');
-const saveIdeaBtn = document.getElementById('save-idea-btn');
-
-const commentForm = document.getElementById('comment-form');
-const commentHeading = document.getElementById('comment-heading');
-const cId = document.getElementById('c-id');
-const cName = document.getElementById('c-name');
-const cText = document.getElementById('c-text');
-const saveCommentBtn = document.getElementById('save-comment-btn');
-
-function openNewIdea() {
-  commentForm.classList.remove('open');
-  fieldId.value = '';
-  fieldTime.value = '';
-  fieldTitle.value = '';
-  fieldWhy.value = '';
-  fieldBy.value = getSavedName();
-  ideaHeading.textContent = 'Drop a New Idea';
-  saveIdeaBtn.textContent = 'Save Idea';
-  ideaForm.classList.add('open');
-  ideaForm.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  setTimeout(() => fieldTitle.focus(), 140);
-}
-
-function openEditIdea(id) {
-  const item = appState.ideas.find((it) => it.id === id);
-  if (!item) return;
-  commentForm.classList.remove('open');
-  fieldId.value = item.id;
-  fieldTime.value = item.time || '';
-  fieldTitle.value = item.title || '';
-  fieldWhy.value = item.why || '';
-  fieldBy.value = item.addedBy || '';
-  ideaHeading.textContent = 'Edit Idea';
-  saveIdeaBtn.textContent = 'Update Idea';
-  ideaForm.classList.add('open');
-  ideaForm.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  setTimeout(() => fieldTitle.focus(), 140);
-}
-
-async function handleDeleteIdea(id) {
-  const item = appState.ideas.find((it) => it.id === id);
-  if (!item || !confirm(`Remove "${item.title}" from the list?`)) return;
-  await store.deleteIdea(id);
-  showToast('Idea removed');
-}
-
-function openNewComment() {
-  ideaForm.classList.remove('open');
-  cId.value = '';
-  cName.value = getSavedName();
-  cText.value = '';
-  commentHeading.textContent = 'Add a Comment';
-  saveCommentBtn.textContent = 'Post Comment';
-  commentForm.classList.add('open');
-  commentForm.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  setTimeout(() => cText.focus(), 140);
-}
-
-function openEditComment(id) {
-  const c = appState.comments.find((it) => it.id === id);
-  if (!c) return;
-  ideaForm.classList.remove('open');
-  cId.value = c.id;
-  cName.value = c.name || '';
-  cText.value = c.text || '';
-  commentHeading.textContent = 'Edit Comment';
-  saveCommentBtn.textContent = 'Update Comment';
-  commentForm.classList.add('open');
-  commentForm.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  setTimeout(() => cText.focus(), 140);
-}
-
-async function handleDeleteComment(id) {
-  if (!confirm('Delete this comment?')) return;
-  await store.deleteComment(id);
-  showToast('Comment removed');
-}
-
-document.getElementById('open-composer-btn').addEventListener('click', () => {
-  if (ideaForm.classList.contains('open') && !fieldId.value) ideaForm.classList.remove('open');
-  else openNewIdea();
+  startQuiz();
+  quizModal.classList.add('open');
 });
-document.getElementById('cancel-composer-btn').addEventListener('click', () => ideaForm.classList.remove('open'));
-
-document.getElementById('open-comment-btn').addEventListener('click', () => {
-  if (commentForm.classList.contains('open') && !cId.value) commentForm.classList.remove('open');
-  else openNewComment();
+document.getElementById('close-quiz-btn').addEventListener('click', () => quizModal.classList.remove('open'));
+quizModal.addEventListener('click', (e) => {
+  if (e.target === quizModal) quizModal.classList.remove('open');
 });
-document.getElementById('open-comment-btn-2').addEventListener('click', openNewComment);
-document.getElementById('cancel-comment-btn').addEventListener('click', () => commentForm.classList.remove('open'));
-
-document.querySelectorAll('.sort-btn').forEach((btn) => {
+document.querySelectorAll('[data-qmode]').forEach((btn) => {
   btn.addEventListener('click', () => {
-    sortMode = btn.dataset.sort;
-    document.querySelectorAll('.sort-btn').forEach((b) => b.classList.toggle('active', b === btn));
-    renderIdeas();
+    quizMode = btn.dataset.qmode;
+    document.querySelectorAll('[data-qmode]').forEach((b) => b.classList.toggle('active', b === btn));
+    startQuiz();
   });
 });
 
-ideaForm.addEventListener('submit', async (e) => {
+/* ========================
+ * CONTROLS & FORM EVENTS
+ * ======================== */
+document.getElementById('region-search').addEventListener('input', (e) => {
+  searchQuery = e.target.value.trim();
+  renderMarkers();
+});
+
+document.querySelectorAll('[data-continent]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    continentFilter = btn.dataset.continent;
+    document.querySelectorAll('[data-continent]').forEach((b) => b.classList.toggle('active', b === btn));
+    renderMarkers();
+  });
+});
+
+document.getElementById('toggle-backbone-btn').addEventListener('click', (e) => {
+  showBackbone = !showBackbone;
+  e.currentTarget.classList.toggle('active', showBackbone);
+  renderBackbone();
+});
+
+document.getElementById('toggle-measure-btn').addEventListener('click', (e) => {
+  measureMode = !measureMode;
+  if (!measureMode) measurePair = [];
+  e.currentTarget.classList.toggle('active', measureMode);
+  renderMeasureLine();
+  renderMarkers();
+});
+
+document.getElementById('clear-measure-btn').addEventListener('click', () => {
+  measurePair = [];
+  renderMeasureLine();
+  renderMarkers();
+});
+
+document.getElementById('ins-bookmark-btn').addEventListener('click', async () => {
+  const saved = await store.toggleBookmark(selectedRegionId);
+  showToast(saved ? `Saved ${selectedRegionId}` : `Removed ${selectedRegionId} from saved`);
+});
+
+document.getElementById('note-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  saveIdeaBtn.disabled = true;
-  const isEdit = Boolean(fieldId.value);
-  const author = fieldBy.value.trim() || 'Family';
+  const authorEl = document.getElementById('note-author');
+  const textEl = document.getElementById('note-text');
+  const catEl = document.getElementById('note-category');
+  const author = authorEl.value.trim() || getSavedName() || 'Explorer';
   setSavedName(author);
 
   try {
-    await store.saveIdea({
-      id: fieldId.value || null,
-      time: fieldTime.value.trim(),
-      title: fieldTitle.value.trim(),
-      why: fieldWhy.value.trim(),
-      addedBy: author
+    await store.addNote({
+      regionId: selectedRegionId,
+      author,
+      category: catEl.value,
+      text: textEl.value.trim()
     });
-    ideaForm.classList.remove('open');
-    celebrate(isEdit ? 'ideaUpdate' : 'idea', author);
+    textEl.value = '';
+    showToast(`Saved note on ${selectedRegionId}, ${author}!`);
   } catch (err) {
-    showToast(err.message || 'Could not save idea');
-  } finally {
-    saveIdeaBtn.disabled = false;
-  }
-});
-
-commentForm.addEventListener('submit', async (e) => {
-  e.preventDefault();
-  saveCommentBtn.disabled = true;
-  const isEdit = Boolean(cId.value);
-  const author = cName.value.trim() || 'Family';
-  setSavedName(author);
-
-  try {
-    await store.saveComment({
-      id: cId.value || null,
-      name: author,
-      text: cText.value.trim()
-    });
-    commentForm.classList.remove('open');
-    celebrate(isEdit ? 'commentUpdate' : 'comment', author);
-  } catch (err) {
-    showToast(err.message || 'Could not post comment');
-  } finally {
-    saveCommentBtn.disabled = false;
+    showToast(err.message || 'Could not save note');
   }
 });
 
 /* ========================
- * BROADCAST & READINESS
+ * BOOTSTRAP
  * ======================== */
-const broadcastForm = document.getElementById('broadcast-form');
-const bAuthor = document.getElementById('b-author');
-const bMessage = document.getElementById('b-message');
+document.getElementById('note-author').value = getSavedName();
+renderBackbone();
+renderMarkers();
+renderInspector();
 
-document.getElementById('edit-broadcast-btn').addEventListener('click', () => {
-  bAuthor.value = getSavedName() || appState.broadcast?.author || '';
-  bMessage.value = appState.broadcast?.message || '';
-  broadcastForm.classList.toggle('open');
-});
-
-document.getElementById('cancel-broadcast-btn').addEventListener('click', () => {
-  broadcastForm.classList.remove('open');
-});
-
-broadcastForm.addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const author = bAuthor.value.trim() || 'Family';
-  setSavedName(author);
-  try {
-    await store.saveBroadcast(bMessage.value.trim(), author);
-    broadcastForm.classList.remove('open');
-    celebrate('broadcast', author);
-  } catch (err) {
-    showToast(err.message || 'Could not update banner');
-  }
-});
-
-const readinessCard = document.getElementById('readiness-card');
-const readinessToggle = document.getElementById('readiness-toggle');
-const readinessCaret = document.getElementById('readiness-caret');
-
-function toggleReadiness() {
-  const open = readinessCard.classList.toggle('open');
-  readinessToggle.setAttribute('aria-expanded', String(open));
-  readinessCaret.textContent = open ? 'Hide List' : 'Show List';
-}
-readinessToggle.addEventListener('click', toggleReadiness);
-readinessToggle.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' || e.key === ' ') {
-    e.preventDefault();
-    toggleReadiness();
-  }
-});
-
-document.getElementById('gear-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const input = document.getElementById('gear-input');
-  const label = input.value.trim();
-  if (!label) return;
-  try {
-    await store.addGearItem(label, getSavedName());
-    input.value = '';
-    celebrate('gear', getSavedName() || 'friend');
-  } catch (err) {
-    showToast(err.message || 'Could not add item');
-  }
-});
-
-/* ========================
- * PHOTO ALBUM MODAL
- * ======================== */
-const photosModal = document.getElementById('photos-modal');
-document.getElementById('trip-photos-btn').addEventListener('click', () => {
-  if (appState.photoAlbumUrl) {
-    window.open(appState.photoAlbumUrl, '_blank', 'noopener,noreferrer');
-    return;
-  }
-  photosModal.classList.add('open');
-});
-document.getElementById('close-photos-btn').addEventListener('click', () => photosModal.classList.remove('open'));
-photosModal.addEventListener('click', (e) => {
-  if (e.target === photosModal) photosModal.classList.remove('open');
-});
-document.getElementById('photos-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const url = document.getElementById('photos-url-input').value.trim();
-  try {
-    await store.savePhotoAlbumUrl(url);
-    photosModal.classList.remove('open');
-    celebrate('photoLink', getSavedName() || 'friend');
-  } catch (err) {
-    showToast(err.message || 'Invalid URL');
-  }
-});
-
-/* ========================
- * HALF DOME SNOWBALL TOSS
- * ======================== */
-const gameModal = document.getElementById('game-modal');
-const gameOverlay = document.getElementById('game-overlay');
-const gameOverlayTitle = document.getElementById('game-overlay-title');
-const gameOverlayDesc = document.getElementById('game-overlay-desc');
-const startGameBtn = document.getElementById('start-game-btn');
-const gameSoundBtn = document.getElementById('game-sound-btn');
-const gamePlayerName = document.getElementById('game-player-name');
-
-const halfDomeGame = createHalfDomeGame({
-  canvas: document.getElementById('halfdome-canvas'),
-  onScoreUpdate: ({ score, combo, timeLeft, wind }) => {
-    document.getElementById('hud-score').textContent = score;
-    document.getElementById('hud-combo').textContent = `${combo}x`;
-    document.getElementById('hud-time').textContent = `${timeLeft}s`;
-    const windMph = Math.round(Math.abs(wind) * 8);
-    document.getElementById('hud-wind').textContent =
-      windMph < 2 ? 'Calm' : `${wind > 0 ? '→' : '←'} ${windMph} mph`;
-  },
-  onGameOver: async ({ score, hits, accuracy, bestCombo }) => {
-    const player = gamePlayerName.value.trim() || getSavedName() || 'Snow Ranger';
-    setSavedName(player);
-    gameOverlayTitle.textContent = `Time! ${score} Points`;
-    gameOverlayDesc.textContent = `${hits} climber hits · ${accuracy}% accuracy · Best streak ${bestCombo}x!`;
-    startGameBtn.textContent = 'Play Again';
-    gameOverlay.classList.remove('hidden');
-
-    if (score > 0) {
-      await store.saveGameScore({ name: player, score, hits, accuracy });
-      celebrate('game', player, `Scored ${score} pts!`);
-    }
-  }
-});
-
-function openGameModal() {
-  gamePlayerName.value = getSavedName();
-  gameModal.classList.add('open');
-  halfDomeGame.renderIdle();
-}
-
-function closeGameModal() {
-  halfDomeGame.stopRound(true);
-  gameOverlay.classList.remove('hidden');
-  gameModal.classList.remove('open');
-}
-
-document.getElementById('open-game-top-btn').addEventListener('click', openGameModal);
-document.getElementById('open-game-card-btn').addEventListener('click', openGameModal);
-document.getElementById('close-game-btn').addEventListener('click', closeGameModal);
-gameModal.addEventListener('click', (e) => {
-  if (e.target === gameModal) closeGameModal();
-});
-
-startGameBtn.addEventListener('click', () => {
-  const player = gamePlayerName.value.trim();
-  if (player) setSavedName(player);
-  gameOverlay.classList.add('hidden');
-  halfDomeGame.startRound();
-});
-
-gameSoundBtn.addEventListener('click', () => {
-  const enabled = halfDomeGame.setSoundEnabled(!halfDomeGame.isSoundEnabled());
-  gameSoundBtn.textContent = enabled ? '🔊 Sound On' : '🔇 Muted';
-});
-
-/* ========================
- * BOOTSTRAP STORE
- * ======================== */
-createStore((nextState) => {
-  appState = nextState;
-  renderAll();
-}).then((createdStore) => {
-  store = createdStore;
+createAtlasStore((nextState) => {
+  atlasState = nextState;
+  renderSyncStatus();
+  renderMarkers();
+  renderInspector();
+  renderLeaderboard();
+}).then((created) => {
+  store = created;
 });

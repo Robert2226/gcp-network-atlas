@@ -7,50 +7,46 @@ service cloud.firestore {
     // Assumed Data Model
     // ===============================================================
     //
-    // App: "Yosemite Winter Escape" collaborative family day-trip planner
-    // Auth: Silent anonymous sign-in (signInAnonymously()) on page load
-    // Scope: All trip documents are locked to tripId == 'yosemite-2026'
+    // App: "GCP Network Atlas" (interactive learning map of Google Cloud's
+    //      publicly documented regions, zones, and data center cities)
+    // Auth: Silent Firebase Anonymous Auth (signInAnonymously()) on page load
+    // Scope: All Atlas documents are locked strictly to atlasId == 'gcp-v1'
     //
-    // Collection: trips/{tripId}/ideas/{ideaId} (tripId == 'yosemite-2026')
-    //   - time: string (required, 0..40 chars)
-    //   - title: string (required, 1..120 chars)
-    //   - why: string (required, 0..360 chars)
-    //   - addedBy: string (required, 1..40 chars)
-    //   - votes: int (required, 0..500)
-    //   - voters: list (required, max 50 entries)
-    //   - orderHint: int | float (optional)
+    // Collection: atlas/{atlasId}/notes/{noteId} (atlasId == 'gcp-v1')
+    // Document ID: auto-generated or client-assigned note ID
+    // Fields:
+    //   - regionId: string (required, 1..40 chars, matches ^[a-z0-9-]+$)
+    //   - author: string (required, 1..40 chars)
+    //   - text: string (required, 1..400 chars)
+    //   - category: string (required, enum: 'networking' | 'zones' | 'latency' | 'sustainability' | 'general')
+    //   - upvotes: int (required, 0..500)
     //   - createdAt: int (>= 0) | timestamp (required, immutable on update)
-    //   - updatedAt: int (>= 0) | timestamp (required)
+    //   - updatedAt: int (>= 0) | timestamp (optional on create, valid on update; cannot be removed once set)
     //
-    // Collection: trips/{tripId}/comments/{commentId} (tripId == 'yosemite-2026')
+    // Collection: atlas/{atlasId}/scores/{scoreId} (atlasId == 'gcp-v1')
+    // Document ID: auto-generated or client-assigned score ID
+    // Access: read and create only (append-only; update and delete denied)
+    // Fields:
     //   - name: string (required, 1..40 chars)
-    //   - text: string (required, 1..500 chars)
-    //   - date: string (required, 0..20 chars)
-    //   - reactions: map (required, keys only in ['heart', 'snow', 'tree', 'hands'], each int 0..500)
-    //   - createdAt: int (>= 0) | timestamp (required, immutable on update)
-    //   - updatedAt: int (>= 0) | timestamp (optional)
+    //   - score: int (required, 0..10000)
+    //   - correct: int (required, 0..50, <= total)
+    //   - total: int (required, 1..50)
+    //   - mode: string (required, enum: 'region' | 'latency' | 'hierarchy')
+    //   - createdAt: int (>= 0) | timestamp (required)
     //
-    // Collection: trips/{tripId}/meta/{docId} (tripId == 'yosemite-2026')
-    //   Document 'broadcast':
-    //     - message: string (required, 0..240 chars)
-    //     - author: string (required, 1..40 chars)
-    //     - updatedAt: int (>= 0) | timestamp (required)
-    //   Document 'config':
-    //     - photoAlbumUrl: string (required, 0..300 chars, '' or '^https://.*')
-    //     - updatedAt: int (>= 0) | timestamp (required)
-    //
-    // Collection: trips/{tripId}/gear/{gearId} (tripId == 'yosemite-2026')
-    //   - label: string (required, 1..80 chars)
-    //   - claimedBy: string (required, 0..40 chars)
-    //   - checked: bool (required)
+    // Collection: atlas/{atlasId}/bookmarks/{uid} (atlasId == 'gcp-v1')
+    // Document ID: Firebase Auth UID (strictly owner-only read/write)
+    // Fields:
+    //   - regions: list (required, max 50 items; first element validated as string 1..40 chars if non-empty*)
     //   - updatedAt: int (>= 0) | timestamp (required)
+    //   *Note: CEL does not support loops over arbitrary-length lists, so full per-element
+    //    validation across all 50 entries cannot be enforced in rules alone.
     //
-    // Collection: trips/{tripId}/scores/{scoreId} (tripId == 'yosemite-2026')
-    //   - name: string (required, 1..40 chars)
-    //   - score: int (required, 0..99999)
-    //   - hits: int (required, 0..500)
-    //   - accuracy: int (required, 0..100)
-    //   - createdAt: int (>= 0) | timestamp (required; create/read only)
+    // Known Prototype Trade-offs (Anonymous Collaborative Auth):
+    //   - Because notes lack an authorUid field and a per-user vote tracking subcollection,
+    //     any signed-in anonymous visitor can edit/delete notes or change upvotes within 0..500.
+    //   - Timestamps accept either Firestore timestamp or non-negative epoch millis without
+    //     server-time recency enforcement to remain compatible with client-side timestamps.
     //
     // ===============================================================
 
@@ -63,12 +59,17 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    // Lock all reads/writes strictly to the single planned trip document tree.
-    function isTargetTrip(tripId) {
-      return tripId == 'yosemite-2026';
+    // Verify caller owns the resource keyed by Firebase Auth UID.
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
     }
 
-    // Verify document has no extraneous fields beyond the allowed schema.
+    // Lock all reads/writes strictly to the single GCP Network Atlas tree.
+    function isTargetAtlas(atlasId) {
+      return atlasId == 'gcp-v1';
+    }
+
+    // Verify document contains no extraneous fields beyond the allowed schema.
     function hasOnlyAllowedFields(data, allowedFields) {
       return data.keys().hasOnly(allowedFields);
     }
@@ -83,7 +84,12 @@ service cloud.firestore {
       return val is string && val.size() >= minLen && val.size() <= maxLen;
     }
 
-    // Validate integer within inclusive [minVal, maxVal] bounds.
+    // Validate GCP region identifier format (lowercase alphanumeric and hyphens, 1..40 chars).
+    function isValidRegionId(val) {
+      return isValidString(val, 1, 40) && val.matches('^[a-z0-9-]+$');
+    }
+
+    // Validate integer type and inclusive [minVal, maxVal] bounds.
     function isValidIntRange(val, minVal, maxVal) {
       return val is int && val >= minVal && val <= maxVal;
     }
@@ -93,99 +99,59 @@ service cloud.firestore {
       return (val is timestamp) || (val is int && val >= 0);
     }
 
-    // Ensure immutable fields are not modified during an update operation.
+    // Validate list type and maximum entry count.
+    function isValidList(val, maxSize) {
+      return val is list && val.size() <= maxSize;
+    }
+
+    // Ensure specified immutable fields are unchanged during an update operation.
     function areImmutableFieldsUnchanged(fields) {
       return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
-    }
-
-    // Validate a single reaction count key if present in the reactions map.
-    function isValidReactionCount(reactions, key) {
-      return !(key in reactions) || isValidIntRange(reactions[key], 0, 500);
-    }
-
-    // Validate the comment reactions map keys and integer bounds.
-    function isValidReactionsMap(reactions) {
-      return reactions is map &&
-        reactions.keys().hasOnly(['heart', 'snow', 'tree', 'hands']) &&
-        isValidReactionCount(reactions, 'heart') &&
-        isValidReactionCount(reactions, 'snow') &&
-        isValidReactionCount(reactions, 'tree') &&
-        isValidReactionCount(reactions, 'hands');
     }
 
     // ===============================================================
     // Domain Validators (Called on BOTH create and update)
     // ===============================================================
 
-    function isValidIdea(data) {
+    function isValidNote(data) {
       return hasOnlyAllowedFields(data, [
-          'time', 'title', 'why', 'addedBy', 'votes', 'voters',
-          'orderHint', 'createdAt', 'updatedAt'
-        ]) &&
-        hasRequiredFields(data, [
-          'time', 'title', 'why', 'addedBy', 'votes', 'voters',
+          'regionId', 'author', 'text', 'category', 'upvotes',
           'createdAt', 'updatedAt'
         ]) &&
-        isValidString(data.time, 0, 40) &&
-        isValidString(data.title, 1, 120) &&
-        isValidString(data.why, 0, 360) &&
-        isValidString(data.addedBy, 1, 40) &&
-        isValidIntRange(data.votes, 0, 500) &&
-        data.voters is list &&
-        data.voters.size() <= 50 &&
-        (!('orderHint' in data) || (data.orderHint is int || data.orderHint is float)) &&
-        isValidTimestampOrMillis(data.createdAt) &&
-        isValidTimestampOrMillis(data.updatedAt);
-    }
-
-    function isValidComment(data) {
-      return hasOnlyAllowedFields(data, [
-          'name', 'text', 'date', 'reactions', 'createdAt', 'updatedAt'
-        ]) &&
         hasRequiredFields(data, [
-          'name', 'text', 'date', 'reactions', 'createdAt'
+          'regionId', 'author', 'text', 'category', 'upvotes', 'createdAt'
         ]) &&
-        isValidString(data.name, 1, 40) &&
-        isValidString(data.text, 1, 500) &&
-        isValidString(data.date, 0, 20) &&
-        isValidReactionsMap(data.reactions) &&
+        isValidRegionId(data.regionId) &&
+        isValidString(data.author, 1, 40) &&
+        isValidString(data.text, 1, 400) &&
+        data.category in ['networking', 'zones', 'latency', 'sustainability', 'general'] &&
+        isValidIntRange(data.upvotes, 0, 500) &&
         isValidTimestampOrMillis(data.createdAt) &&
         (!('updatedAt' in data) || isValidTimestampOrMillis(data.updatedAt));
     }
 
-    function isValidBroadcast(data) {
-      return hasOnlyAllowedFields(data, ['message', 'author', 'updatedAt']) &&
-        hasRequiredFields(data, ['message', 'author', 'updatedAt']) &&
-        isValidString(data.message, 0, 240) &&
-        isValidString(data.author, 1, 40) &&
-        isValidTimestampOrMillis(data.updatedAt);
-    }
-
-    function isValidConfig(data) {
-      return hasOnlyAllowedFields(data, ['photoAlbumUrl', 'updatedAt']) &&
-        hasRequiredFields(data, ['photoAlbumUrl', 'updatedAt']) &&
-        isValidString(data.photoAlbumUrl, 0, 300) &&
-        (data.photoAlbumUrl == '' || data.photoAlbumUrl.matches('^https://.*')) &&
-        isValidTimestampOrMillis(data.updatedAt);
-    }
-
-    function isValidGearItem(data) {
-      return hasOnlyAllowedFields(data, ['label', 'claimedBy', 'checked', 'updatedAt']) &&
-        hasRequiredFields(data, ['label', 'claimedBy', 'checked', 'updatedAt']) &&
-        isValidString(data.label, 1, 80) &&
-        isValidString(data.claimedBy, 0, 40) &&
-        data.checked is bool &&
-        isValidTimestampOrMillis(data.updatedAt);
-    }
-
     function isValidScore(data) {
-      return hasOnlyAllowedFields(data, ['name', 'score', 'hits', 'accuracy', 'createdAt']) &&
-        hasRequiredFields(data, ['name', 'score', 'hits', 'accuracy', 'createdAt']) &&
+      return hasOnlyAllowedFields(data, [
+          'name', 'score', 'correct', 'total', 'mode', 'createdAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'name', 'score', 'correct', 'total', 'mode', 'createdAt'
+        ]) &&
         isValidString(data.name, 1, 40) &&
-        isValidIntRange(data.score, 0, 99999) &&
-        isValidIntRange(data.hits, 0, 500) &&
-        isValidIntRange(data.accuracy, 0, 100) &&
+        isValidIntRange(data.score, 0, 10000) &&
+        isValidIntRange(data.correct, 0, 50) &&
+        isValidIntRange(data.total, 1, 50) &&
+        data.correct <= data.total &&
+        data.mode in ['region', 'latency', 'hierarchy'] &&
         isValidTimestampOrMillis(data.createdAt);
+    }
+
+    function isValidBookmarks(data) {
+      return hasOnlyAllowedFields(data, ['regions', 'updatedAt']) &&
+        hasRequiredFields(data, ['regions', 'updatedAt']) &&
+        isValidList(data.regions, 50) &&
+        (data.regions.size() == 0 || isValidString(data.regions[0], 1, 40)) &&
+        isValidTimestampOrMillis(data.updatedAt);
     }
 
     // ===============================================================
@@ -197,56 +163,34 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    match /trips/{tripId} {
+    match /atlas/{atlasId} {
 
-      // Itinerary ideas board
-      match /ideas/{ideaId} {
-        allow read: if isAuthenticated() && isTargetTrip(tripId);
-        allow create: if isAuthenticated() && isTargetTrip(tripId) &&
-          isValidIdea(request.resource.data);
-        allow update: if isAuthenticated() && isTargetTrip(tripId) &&
-          isValidIdea(request.resource.data) &&
-          areImmutableFieldsUnchanged(['createdAt']);
-        allow delete: if isAuthenticated() && isTargetTrip(tripId);
+      // Collaborative study notes attached to GCP regions
+      match /notes/{noteId} {
+        allow read: if isAuthenticated() && isTargetAtlas(atlasId);
+        allow create: if isAuthenticated() && isTargetAtlas(atlasId) &&
+          isValidNote(request.resource.data);
+        allow update: if isAuthenticated() && isTargetAtlas(atlasId) &&
+          isValidNote(request.resource.data) &&
+          areImmutableFieldsUnchanged(['createdAt']) &&
+          (!('updatedAt' in resource.data) || 'updatedAt' in request.resource.data);
+        allow delete: if isAuthenticated() && isTargetAtlas(atlasId);
       }
 
-      // Family comments & reactions
-      match /comments/{commentId} {
-        allow read: if isAuthenticated() && isTargetTrip(tripId);
-        allow create: if isAuthenticated() && isTargetTrip(tripId) &&
-          isValidComment(request.resource.data);
-        allow update: if isAuthenticated() && isTargetTrip(tripId) &&
-          isValidComment(request.resource.data) &&
-          areImmutableFieldsUnchanged(['createdAt']);
-        allow delete: if isAuthenticated() && isTargetTrip(tripId);
-      }
-
-      // Trip metadata documents ('broadcast' and 'config' only)
-      match /meta/{docId} {
-        allow read: if isAuthenticated() && isTargetTrip(tripId);
-        allow create, update: if isAuthenticated() && isTargetTrip(tripId) && (
-          (docId == 'broadcast' && isValidBroadcast(request.resource.data)) ||
-          (docId == 'config' && isValidConfig(request.resource.data))
-        );
-        allow delete: if false;
-      }
-
-      // Shared packing / gear checklist
-      match /gear/{gearId} {
-        allow read: if isAuthenticated() && isTargetTrip(tripId);
-        allow create: if isAuthenticated() && isTargetTrip(tripId) &&
-          isValidGearItem(request.resource.data);
-        allow update: if isAuthenticated() && isTargetTrip(tripId) &&
-          isValidGearItem(request.resource.data);
-        allow delete: if isAuthenticated() && isTargetTrip(tripId);
-      }
-
-      // Snowball game high scores (append-only)
+      // Quiz leaderboard scores (append-only: update and delete denied)
       match /scores/{scoreId} {
-        allow read: if isAuthenticated() && isTargetTrip(tripId);
-        allow create: if isAuthenticated() && isTargetTrip(tripId) &&
+        allow read: if isAuthenticated() && isTargetAtlas(atlasId);
+        allow create: if isAuthenticated() && isTargetAtlas(atlasId) &&
           isValidScore(request.resource.data);
         allow update, delete: if false;
+      }
+
+      // Per-user saved region bookmarks (strictly owner-only)
+      match /bookmarks/{uid} {
+        allow read: if isOwner(uid) && isTargetAtlas(atlasId);
+        allow create, update: if isOwner(uid) && isTargetAtlas(atlasId) &&
+          isValidBookmarks(request.resource.data);
+        allow delete: if isOwner(uid) && isTargetAtlas(atlasId);
       }
     }
   }
